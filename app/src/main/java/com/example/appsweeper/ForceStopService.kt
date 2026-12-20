@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -45,6 +46,19 @@ class ForceStopService : AccessibilityService() {
     private var total = 0
     private var done = 0
 
+    /** Only windows owned by the Settings app are ever read or clicked. */
+    private val settingsPackages: Set<String> by lazy {
+        val set = mutableSetOf("com.android.settings")
+        try {
+            packageManager.resolveActivity(
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")),
+                PackageManager.MATCH_DEFAULT_ONLY
+            )?.activityInfo?.packageName?.takeIf { it != "android" }?.let { set += it }
+        } catch (e: Exception) {
+        }
+        set
+    }
+
     private val timeout = Runnable {
         current?.let { failed += it }
         next()
@@ -72,7 +86,10 @@ class ForceStopService : AccessibilityService() {
 
     private fun begin(pkgs: List<String>, toApp: Boolean) {
         if (stage != Stage.IDLE) {
+            val before = queue.size
             pkgs.forEach { if (it != current && it !in queue) queue.addLast(it) }
+            total += queue.size - before
+            wakeLock?.acquire(queue.size * 13000L + 20000L) // extend the screen-on time
             return
         }
         queue.clear()
@@ -90,7 +107,11 @@ class ForceStopService : AccessibilityService() {
         wakeLock = pm.newWakeLock(
             PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
             "appsweeper:forcestop"
-        ).apply { acquire(queue.size * 8000L + 20000L) }
+        ).apply {
+            setReferenceCounted(false)
+            // worst case per app: 6 s open timeout + 6 s confirm timeout + back
+            acquire(queue.size * 13000L + 20000L)
+        }
 
         stage = Stage.WAIT
         handler.postDelayed({
@@ -249,12 +270,15 @@ class ForceStopService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (stage != Stage.OPEN && stage != Stage.CONFIRM) return
         val root = rootInActiveWindow ?: return
+        // Never touch any window that is not the Settings app (other apps, system dialogs...)
+        val owner = root.packageName?.toString()
+        if (owner == null || owner !in settingsPackages) return
 
         when (stage) {
             Stage.OPEN -> {
-                // Only act on the page that shows the app we are working on
-                if (root.findAccessibilityNodeInfosByText(currentLabel).isNullOrEmpty()) return
-                val btn = findByTexts(root, FORCE_STOP_IDS, FORCE_STOP_TEXTS) ?: return
+                // Only act on the page whose title/name is exactly the app we are working on
+                if (!pageShowsLabel(root)) return
+                val btn = findVerified(root, FORCE_STOP_IDS, FORCE_STOP_TEXTS) ?: return
                 if (!btn.isEnabled) {
                     // Already stopped, or the app is protected by the phone. Skip it.
                     backThenNext()
@@ -267,7 +291,7 @@ class ForceStopService : AccessibilityService() {
                 }
             }
             Stage.CONFIRM -> {
-                val ok = findByTexts(root, CONFIRM_IDS, CONFIRM_TEXTS) ?: return
+                val ok = findVerified(root, CONFIRM_IDS, CONFIRM_TEXTS) ?: return
                 if (ok.performAction(AccessibilityNodeInfo.ACTION_CLICK)) backThenNext()
             }
             else -> {}
@@ -276,17 +300,32 @@ class ForceStopService : AccessibilityService() {
 
     // -------------------------------------------------------------- helpers
 
-    private fun findByTexts(
+    /** True if the page on screen shows a node whose text is exactly the current app's name. */
+    private fun pageShowsLabel(root: AccessibilityNodeInfo): Boolean =
+        root.findAccessibilityNodeInfosByText(currentLabel)
+            ?.any { it.text?.toString()?.trim().equals(currentLabel, ignoreCase = true) } == true
+
+    private fun textIsOneOf(n: AccessibilityNodeInfo, texts: List<String>): Boolean {
+        val s = n.text?.toString()?.trim() ?: return false
+        return texts.any { it.equals(s, ignoreCase = true) }
+    }
+
+    /**
+     * Finds a button, trying view ids first (language independent) and then text.
+     * A node found by id is only accepted if its visible text is one of the expected
+     * labels, so a wrong id can never lead to clicking Uninstall / Disable.
+     */
+    private fun findVerified(
         root: AccessibilityNodeInfo,
         ids: List<String>,
         texts: List<String>
     ): AccessibilityNodeInfo? {
         for (id in ids) {
-            root.findAccessibilityNodeInfosByViewId(id)?.firstOrNull()?.let { return clickableSelfOrParent(it) }
+            val hit = root.findAccessibilityNodeInfosByViewId(id)?.firstOrNull { textIsOneOf(it, texts) }
+            if (hit != null) return clickableSelfOrParent(hit)
         }
         for (t in texts) {
-            val hit = root.findAccessibilityNodeInfosByText(t)
-                ?.firstOrNull { it.text?.toString()?.trim().equals(t, ignoreCase = true) }
+            val hit = root.findAccessibilityNodeInfosByText(t)?.firstOrNull { textIsOneOf(it, listOf(t)) }
             if (hit != null) return clickableSelfOrParent(hit)
         }
         return null

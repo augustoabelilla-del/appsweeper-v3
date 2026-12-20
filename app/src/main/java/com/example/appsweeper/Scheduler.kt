@@ -65,8 +65,14 @@ class AlarmReceiver : BroadcastReceiver() {
             try {
                 val s = Store(context).schedules().firstOrNull { it.id == id }
                 if (s != null && s.enabled) {
-                    Killer.sweep(context)
-                    Scheduler.schedule(context, s) // set up the next run
+                    // Arm the next run FIRST: alarms are one-shot, so if the sweep
+                    // throws or the process dies, the schedule must still survive.
+                    Scheduler.schedule(context, s)
+                    try {
+                        Killer.sweep(context)
+                    } catch (e: Exception) {
+                        Store(context).lastNote = "Scheduled sweep failed: ${e.message}"
+                    }
                 }
             } finally {
                 pending.finish()

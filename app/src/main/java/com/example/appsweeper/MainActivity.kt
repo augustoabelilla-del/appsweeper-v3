@@ -114,8 +114,11 @@ fun SweeperApp() {
             refresh()
             message = if (useAccess && accessOn && r.attempted > 0) {
                 "Closing ${r.attempted} apps with Accessibility. The screen will flip through each app's info page, then return here."
+            } else if (useRoot) {
+                "Force-stopped ${r.attempted - r.failed.size} of ${r.attempted} apps"
             } else {
-                "Sent close request to ${r.attempted} apps"
+                "Asked Android to end the background processes of ${r.attempted} apps. " +
+                    "Without root or Accessibility, Android does not say whether it worked."
             }
         }
     }
